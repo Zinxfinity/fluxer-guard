@@ -16,22 +16,37 @@
 //   watch  Counts and logs only. Nothing is slowed down or held back. Use it
 //          to find out what's being sent before you change anything.
 //   guard  Also protects you:
-//            - paces requests (3 a second per process by default),
+//            - paces requests per process: 3 a second, or 20 if Fluxer has
+//              raised your bot's global limit. By default it checks that
+//              itself (rps: 'auto', see below); highLimit: true or a number
+//              for rps sets it yourself,
 //            - after a long 429 (30 seconds or more), pauses that route
 //              ("GET /guilds/:id") in every process on the machine until
-//              Fluxer's retry-after has passed. A global 429, or long 429s on
-//              3 different routes within 10 minutes, pauses everything.
-//              Paused requests fail at once without touching the network,
-//              so your own retries can't make the block longer,
+//              Fluxer's retry-after has passed. Fluxer says which limit it
+//              was (X-RateLimit-Scope); a global one pauses everything. When
+//              a 429 doesn't say, long 429s on 3 different routes within 10
+//              minutes count as global. Paused requests fail at once without
+//              touching the network, so your own retries can't make the
+//              block longer,
 //            - sends at most 1 a second while anything is paused and for
 //              2 minutes after, because going straight back to full speed
 //              can turn a 10-minute block into 30 or 60,
 //            - keeps bot-token GETs for a server, its roles or its channels
 //              for 15 seconds, so the same thing isn't fetched repeatedly.
 //
+// Fluxer's global limit is 50 requests a second per bot. Fluxer can raise it
+// (to 1,200) for a bot that needs more, which shows as the HIGH_GLOBAL_RATE_LIMIT
+// account flag (bit 33). With rps: 'auto' the guard reads the bot's own flags
+// once it has logged in (fluxerjs), or asks GET /users/@me once on the first
+// bot-token fetch(). If the flag is there it paces at 20 a second, otherwise
+// it stays at 3. If Fluxer doesn't show the flag to your bot, set highLimit.
+// Route limits are separate and unchanged either way; they're what the
+// pauses protect.
+//
 // Both modes log a summary every 15 minutes (requests by route, how many were
 // rate limited, the busiest channel when it took 50 or more messages), a line
-// for every long 429 naming the route, and at most one line a minute when
+// for every long 429 naming the route, its scope and its bucket (what Fluxer
+// asks for if you report a rate limit), and at most one line a minute when
 // Fluxer can't be reached at all. guardReport() returns the same numbers for a
 // command or a dashboard.
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -40,12 +55,20 @@ import { join } from 'node:path';
 
 // ── Settings ─────────────────────────────────────────────────────────────────
 // Set by the first install call; later calls can change name and rate.
+const NORMAL_RPS = 3;
+const HIGH_RPS = 20;
+const HIGH_GLOBAL_RATE_LIMIT = 1n << 33n;
+const RATE_LIMIT_BYPASS = 1n << 47n;
 const settings = {
   mode: 'guard',
   name: `pid ${process.pid}`,
-  rps: 3,
-  burst: 6,
-  apiHosts: new Set(['api.fluxer.app']),
+  rps: NORMAL_RPS,
+  burst: NORMAL_RPS * 2,
+  rpsAuto: true, // false once rps or highLimit is set by hand
+  // Where Fluxer's API is, as host plus path. fluxer.com also serves the web
+  // app, so only fluxer.com/api counts. api.fluxer.app is the old address,
+  // which stops working on 1 November 2027.
+  apiRoots: [{ host: 'fluxer.com', path: '/api' }, { host: 'api.fluxer.app', path: '' }],
   pauseFile: join(tmpdir(), 'fluxer-guard-pause.json'),
   cacheMs: 15_000,
   statsEveryMs: 15 * 60_000,
@@ -64,17 +87,40 @@ function configure(opts = {}) {
     settings.mode = opts.mode;
   }
   if (opts.name) settings.name = String(opts.name);
-  if (opts.rps != null) {
-    settings.rps = Math.max(0.5, Number(opts.rps) || 3);
-    settings.burst = Math.max(2, Math.ceil(settings.rps * 2));
-    tokens = Math.min(tokens, settings.burst);
-  }
-  if (opts.apiHosts) settings.apiHosts = new Set([...opts.apiHosts].map(h => String(h).toLowerCase()));
+  if (opts.highLimit != null) { settings.rpsAuto = false; setRate(opts.highLimit ? HIGH_RPS : NORMAL_RPS); }
+  if (opts.rps === 'auto') settings.rpsAuto = opts.highLimit == null;
+  else if (opts.rps != null) { settings.rpsAuto = false; setRate(Number(opts.rps) || NORMAL_RPS); }
+  if (opts.apiHosts) settings.apiRoots = [...opts.apiHosts].map(h => ({ host: String(h).toLowerCase(), path: '' }));
+  if (opts.apiRoots) settings.apiRoots = [...opts.apiRoots].map(parseRoot).filter(Boolean);
   if (opts.pauseFile !== undefined) settings.pauseFile = opts.pauseFile; // null: this process only
   if (opts.cacheMs != null) settings.cacheMs = Math.max(0, Number(opts.cacheMs) || 0);
   if (opts.statsEveryMs != null) settings.statsEveryMs = Math.max(60_000, Number(opts.statsEveryMs) || 0);
   if (opts.busyChannel != null) settings.busyChannel = Math.max(1, Number(opts.busyChannel) || 50);
   if (opts.logger) settings.logger = opts.logger;
+}
+function setRate(rps) {
+  settings.rps = Math.max(0.5, rps);
+  settings.burst = Math.max(2, Math.ceil(settings.rps * 2));
+  tokens = Math.min(tokens, settings.burst);
+}
+
+// ── Has Fluxer raised this bot's global limit? (rps: 'auto') ─────────────────
+// Checked once per process, from the bot's own account flags.
+let limitChecked = false;
+function applyAccountFlags(flags, where) {
+  if (limitChecked || !settings.rpsAuto) return;
+  let bits = null;
+  try { if (flags != null) bits = BigInt(typeof flags === 'object' && 'bitfield' in flags ? flags.bitfield : flags); } catch { bits = null; }
+  if (bits == null) return; // not shown here; another source may still say
+  limitChecked = true;
+  const high = (bits & HIGH_GLOBAL_RATE_LIMIT) !== 0n || (bits & RATE_LIMIT_BYPASS) !== 0n;
+  setRate(high ? HIGH_RPS : NORMAL_RPS);
+  log(`${tag()}: ${high ? `this bot has a raised global limit (${where}), so requests are paced at ${HIGH_RPS} a second.` : `no raised global limit shown for this bot (${where}), so requests stay at ${NORMAL_RPS} a second. If Fluxer told you it raised your limit, pass highLimit: true.`}`);
+}
+function noFlagsShown(where) {
+  if (limitChecked || !settings.rpsAuto) return;
+  limitChecked = true;
+  log(`${tag()}: Fluxer didn't show this bot's account flags (${where}), so requests stay at ${settings.rps} a second. If Fluxer raised your limit, pass highLimit: true.`);
 }
 const guarding = () => settings.mode === 'guard';
 const tag = () => `[fluxer-guard] ${settings.name}`;
@@ -126,10 +172,25 @@ function noteUnreachable(err, key) {
 }
 
 // "GET /guilds/:id/members/:id", for pauses, counting and log lines.
+// 'https://chat.example.com/api' -> { host, path }. A bare hostname counts
+// every path on it.
+function parseRoot(r) {
+  try {
+    const u = new URL(/^https?:\/\//i.test(r) ? r : `https://${r}`);
+    return { host: u.host.toLowerCase(), path: u.pathname.replace(/\/+$/, '') };
+  } catch { return null; }
+}
+
+function isApiUrl(u) {
+  const h = u.host.toLowerCase();
+  return settings.apiRoots.some(r => r.host === h && (r.path === '' || u.pathname === r.path || u.pathname.startsWith(`${r.path}/`)));
+}
+
 export function routeKey(method, path) {
   const p = String(path)
     .replace(/^https?:\/\/[^/]+/, '')
     .split('?')[0]
+    .replace(/^\/api(?=\/)/, '') // fluxer.com/api/...
     .replace(/^\/v\d+(?=\/)/, '')
     .replace(/\/webhooks\/\d+\/[^/]+/, '/webhooks/:id/:token')
     // Every emoji is one route: counting each separately would make one burst
@@ -179,20 +240,26 @@ export function pauseRemainingMs(key = null) {
 }
 
 // A long 429. Guard mode pauses the route (key null: every route); watch mode
-// only says what it would have done.
-function notePause(ms, why, key = null) {
+// only says what it would have done. limit: { scope, bucket } from Fluxer's
+// answer when it said: scope 'global' means every route, any other scope
+// ('user', 'shared') only this one.
+function notePause(ms, why, key = null, limit = {}) {
   const now = Date.now();
   const until = now + ms;
-  if (key) {
+  const detail = [limit.scope && `scope ${limit.scope}`, limit.bucket && `bucket ${limit.bucket}`].filter(Boolean).join(', ');
+  if (detail) why = `${why}, ${detail}`;
+  if (limit.scope === 'global') key = null;
+  // Without a scope, three limited routes in a row is taken as global.
+  if (key && !limit.scope) {
     recentRoutePauses.push({ key, at: now });
     while (recentRoutePauses.length && now - recentRoutePauses[0].at > ESCALATE_WINDOW) recentRoutePauses.shift();
     const distinct = new Set(recentRoutePauses.map(p => p.key)).size;
     if (distinct >= ESCALATE_ROUTES) {
-      why = `${why}; ${distinct} different routes limited within ${ESCALATE_WINDOW / 60_000} min, treating it as machine-wide`;
+      why = `${why}; ${distinct} different routes limited within ${ESCALATE_WINDOW / 60_000} min without Fluxer saying which limit, treating it as machine-wide`;
       key = null;
     }
   }
-  report.longLimits.push({ at: now, route: key ?? 'every route', seconds: Math.round(ms / 1000), why });
+  report.longLimits.push({ at: now, route: key ?? 'every route', seconds: Math.round(ms / 1000), why, scope: limit.scope ?? null, bucket: limit.bucket ?? null });
   if (report.longLimits.length > 50) report.longLimits.shift();
 
   if (!guarding()) {
@@ -312,6 +379,21 @@ export function installRestGuard(client, options = {}) {
   // before retrying. A long one is noted (and paused in guard mode, which
   // cancels that sleep through the signal passed below).
   const rl = rm.rateLimiter;
+  // The library reads Fluxer's headers but keeps only the timing, so the
+  // scope and bucket of the last denial are kept here, by route.
+  const lastLimit = new Map(); // route key -> { scope, bucket, at }
+  const limitFor = key => { const l = lastLimit.get(key); return l && Date.now() - l.at < 5000 ? l : {}; };
+  if (rl?.updateFromHeaders) {
+    const updateFromHeaders = rl.updateFromHeaders.bind(rl);
+    rl.updateFromHeaders = (route, headers) => {
+      const scope = headers?.get?.('x-ratelimit-scope');
+      if (scope) {
+        lastLimit.set(keyFromLibraryRoute(route) ?? String(route), { scope, bucket: headers.get('x-ratelimit-bucket') ?? null, at: Date.now() });
+        if (lastLimit.size > 200) lastLimit.delete(lastLimit.keys().next().value);
+      }
+      return updateFromHeaders(route, headers);
+    };
+  }
   if (rl?.setBucket) {
     const setBucket = rl.setBucket.bind(rl);
     rl.setBucket = (route, limit, remaining, resetAt) => {
@@ -319,9 +401,25 @@ export function installRestGuard(client, options = {}) {
       const ms = resetAt - Date.now();
       if (remaining <= 0 && ms >= LONG_LIMIT_MS) {
         const key = keyFromLibraryRoute(route);
-        notePause(ms, `429 on ${key ?? route}`, key);
+        notePause(ms, `429 on ${key ?? route}`, key, limitFor(key ?? String(route)));
       }
     };
+  }
+
+  // rps: 'auto': once logged in, the bot's own user carries its account flags.
+  // If they aren't there, ask GET /users/@me once.
+  if (settings.rpsAuto && typeof client.once === 'function') {
+    const onReady = async () => {
+      if (limitChecked || !settings.rpsAuto) return;
+      const own = client.user?.flags;
+      if (own != null) return applyAccountFlags(own, 'its account flags');
+      try {
+        const me = await request('GET', '/users/@me');
+        if (me?.flags != null) applyAccountFlags(me.flags, 'GET /users/@me');
+        else noFlagsShown('GET /users/@me');
+      } catch { noFlagsShown('GET /users/@me failed'); }
+    };
+    for (const ev of ['ready', 'clientReady']) client.once(ev, () => { onReady(); });
   }
   if (rl?.setGlobalReset) {
     const setGlobalReset = rl.setGlobalReset.bind(rl);
@@ -356,7 +454,8 @@ export function installRestGuard(client, options = {}) {
       if (err?.name === 'RateLimitError' || err?.statusCode === 429) {
         tally(key, 'limited');
         const ms = Number(err.retryAfter) * 1000;
-        if (ms >= LONG_LIMIT_MS) notePause(ms, `429 on ${key}`, err.global ? null : key);
+        const limit = err.global ? { ...limitFor(key), scope: 'global' } : limitFor(key);
+        if (ms >= LONG_LIMIT_MS) notePause(ms, `429 on ${key}`, key, limit);
       }
       noteUnreachable(err, key);
       const left = pauseRemainingMs(key);
@@ -373,7 +472,7 @@ export function installRestGuard(client, options = {}) {
 // ── fetch() calls ────────────────────────────────────────────────────────────
 
 const getCache = new Map(); // `${auth}|${url}` -> { at, status, headers, body }
-const CACHEABLE = /^\/(?:v\d+\/)?guilds\/\d+(?:\/(?:roles|channels))?$/;
+const CACHEABLE = /^\/(?:api\/)?(?:v\d+\/)?guilds\/\d+(?:\/(?:roles|channels))?$/;
 
 function pausedResponse(ms, key) {
   const secs = Math.ceil(ms / 1000);
@@ -385,13 +484,27 @@ function pausedResponse(ms, key) {
 
 async function readLimit(res) {
   let ms = Number(res.headers.get('retry-after')) * 1000 || 0;
-  let global = res.headers.get('x-ratelimit-global') === 'true';
+  let scope = res.headers.get('x-ratelimit-scope') || null;
+  if (res.headers.get('x-ratelimit-global') === 'true') scope = 'global';
   try {
     const body = await res.clone().json();
     if (!ms && Number(body?.retry_after) > 0) ms = Number(body.retry_after) * 1000;
-    if (body?.global === true) global = true;
+    if (body?.global === true) scope = 'global';
   } catch { /* not JSON */ }
-  return { ms, global };
+  return { ms, limit: { scope, bucket: res.headers.get('x-ratelimit-bucket') || null } };
+}
+
+// rps: 'auto' for fetch() users: on the first bot-token request, ask the same
+// API for the bot's own account once, outside the guard.
+let flagCheckStarted = false;
+function checkFlagsByFetch(realFetch, parsed, auth) {
+  if (flagCheckStarted || limitChecked || !settings.rpsAuto || !auth.startsWith('Bot ')) return;
+  flagCheckStarted = true;
+  const version = parsed.pathname.match(/^\/v\d+(?=\/)/)?.[0] ?? '/v1';
+  realFetch(`${parsed.origin}${version}/users/@me`, { headers: { authorization: auth } })
+    .then(r => (r.ok ? r.json() : null))
+    .then(me => (me?.flags != null ? applyAccountFlags(me.flags, 'GET /users/@me') : noFlagsShown('GET /users/@me')))
+    .catch(() => noFlagsShown('GET /users/@me failed'));
 }
 
 export function installFetchGuard(options = {}) {
@@ -404,11 +517,12 @@ export function installFetchGuard(options = {}) {
     const url = typeof input === 'string' ? input : (input?.url ?? String(input));
     let parsed;
     try { parsed = new URL(url); } catch { return realFetch(input, init); }
-    if (!settings.apiHosts.has(parsed.host.toLowerCase())) return realFetch(input, init);
+    if (!isApiUrl(parsed)) return realFetch(input, init);
 
     const method = String(init.method ?? input?.method ?? 'GET').toUpperCase();
     const key = routeKey(method, url);
     const auth = new Headers(init.headers ?? input?.headers ?? undefined).get('authorization') ?? '';
+    checkFlagsByFetch(realFetch, parsed, auth);
 
     // Any change can make a cached read stale, so a write clears them all.
     if (method !== 'GET') getCache.clear();
@@ -432,8 +546,8 @@ export function installFetchGuard(options = {}) {
     const res = await realFetch(input, init).catch((err) => { noteUnreachable(err, key); throw err; });
     if (res.status === 429) {
       tally(key, 'limited');
-      const { ms, global } = await readLimit(res);
-      if (ms >= LONG_LIMIT_MS) notePause(ms, `429 on ${key}`, global ? null : key);
+      const { ms, limit } = await readLimit(res);
+      if (ms >= LONG_LIMIT_MS) notePause(ms, `429 on ${key}`, key, limit);
     } else if (cacheKey && res.ok) {
       const body = await res.clone().arrayBuffer();
       getCache.set(cacheKey, { at: Date.now(), status: res.status, headers: [...res.headers.entries()], body });
